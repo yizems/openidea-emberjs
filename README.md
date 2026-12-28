@@ -146,9 +146,11 @@ export default class Demo extends Component {
 | `this.foo.member`、`this.get('foo').member`、`get(this, 'foo').member` | 注入服务文件中的 `member`（含服务自身 mixin 中的成员），并在 `this.foo.` 后补全服务成员 |
 | `this.get('foo.bar')`、`this.set('foo.bar', …)`、`get(this, 'foo.bar')` | 沿点分路径进入注入服务，跳到 `bar`（含 `app/services/*` 的重导出跟随）；`this.get('foo.')` 补全服务成员 |
 | `this.get('config.apiUrl')` 等嵌套对象字面量路径 | 当前对象中的 `config: { apiUrl: … }` 对应键；`this.get('config.')` 补全嵌套键 |
+| `observer('foo', 'router.currentRouteName', …)` / `computed('foo', 'bar.baz', …)` 中的依赖字符串 | 与 `this.get('foo')` 相同：跳到本地成员或沿点分路径进入注入服务成员 |
 | `Component.extend(MyMixin, { … })` 中的 `this.x` | 同文件 `const MyMixin = Mixin.create({…})` 或 `import MyMixin from '.../mixins/...'` 中的 `x`，包含 `node_modules` 里的 addon mixin（`my-addon/mixins/foo`、`@scope/addon/mixins/foo`） |
 | addon 提供的服务（`app/services/<name>.js` 有 `export { default } from 'my-addon/services/<name>'`） | 跟随重导出跳到 `node_modules/<pkg>/addon/services/<name>.js` 等实现文件 |
-| 没有 `app/services` 重导出的 addon 服务 | 按根 `package.json` 依赖探测 `node_modules/<pkg>/{addon,app,src,services}/services/<name>.js`，跳到服务实现成员 |
+| 没有 `app/services` 重导出的 addon 服务 | 按服务名匹配（`<name>` / `ember-<name>`）优先，再按 `package.json` 的 `ember-addon` 标记筛出的根依赖与一级传递 addon 探测 `node_modules/<pkg>/{addon,app,src,services}/services/<name>.{js,ts}`，跳到服务实现成员 |
+| `ember-source` 内置服务（如 `router: service()`，含 `RouterService.reopen` 上的属性） | 探测 `node_modules/ember-source/dist/packages/@ember/-internals/routing/lib/services/<name>.{js,ts}`，并合并服务文件内多个 body 的成员 |
 | `.hbs` 模板中的 `{{this.foo}}`、`{{get this "foo"}}`、`{{this.api.fetchUser()}}` | 自动定位模板对应的 controller / route / component JS/TS，再解析其成员；`{{this.` 后给出补全 |
 | `{{action "save"}}` / `{{#if (eq foo.bar 'x')}}` 等裸路径 | action 名跳到 `actions: { save() {} }`；裸路径 `foo.bar` 跳到对应属性或注入服务成员 |
 | `{{t "demo.heading"}}` | 跳到 `translations/` 或 `app/translations/` 下 YAML/JSON 的嵌套翻译键，优先英文 locale；支持补全 |
@@ -192,7 +194,7 @@ export default class Demo extends Component {
 
 - 支持经典 `extend()` / `Mixin.create()` 与原生 class 的 `@service` 字段、普通字段和方法；其他 class 装饰器与继承链上的成员不解析。
 - 不解析运行时动态生成的 mixin、字符串拼接的 key，也不做 Pods 与传统布局之间的类型转换。
-- `node_modules` 被 IDE 的项目文件索引默认排除，因此插件不扫描整个目录：addon mixin 按导入路径推导候选文件，addon 服务先查 `app/services/*` 及其 re-export，再按根 `package.json` 依赖做有上限（最多 200 个包 / 320 次探测）的候选路径探测并缓存；链接到 `node_modules` 之外的包或非常规目录布局不在覆盖范围内。
+- `node_modules` 被 IDE 的项目文件索引默认排除，因此插件不扫描整个目录：addon mixin 按导入路径推导候选文件，addon 服务先查 `app/services/*` 及其 re-export，再按服务名匹配的包（`<name>` / `ember-<name>`）优先、其后按 `package.json` 的 `ember-addon` 标记筛出的根依赖与一级传递 addon 探测 `addon/app/src/services/<name>.{js,ts}`（最多 400 个包 / 640 次探测），`ember-source` 内置服务（如 `router`）按固定 `dist/packages/@ember/-internals/routing/lib/services/` 路径解析；已完成的探测结果（含未找到）会缓存，未完成结果不缓存，链接到 `node_modules` 之外的包或非常规目录布局不在覆盖范围内。
 - 为避免抢占通用 LSP 的 hover/格式化，ELS 的 `features` 未包含 `formatting`、`rename`、`implementation`、`inlay-hint`。
 - 编辑器 provider 有约 50 ms 应答预算，addon 探测在达到次数上限或耗时约 20 ms 时会提前退出，且不缓存未完成结果。
 - 文档索引只处理 `app/`、`addon/`、`tests/`、`translations/`、`app/styles/`、`styles/` 以及 `node_modules` 中的 addon 服务文件；超过 256 KiB 或符号密度过高的文件（如压缩产物）会被跳过，以避免超出宿主 CPU 预算。

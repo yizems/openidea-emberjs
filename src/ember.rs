@@ -812,6 +812,30 @@ pub fn this_ref_at(doc: &DocumentModel, at: Position) -> Option<ThisRef> {
         }
     }
 
+    // `observer('a', 'b.c', …)` / `computed('a', 'b.c', …)` dependency strings
+    for callee_idx in 0..tokens.len().saturating_sub(1) {
+        if tokens[callee_idx].kind != TokenKind::Ident
+            || !matches!(tokens[callee_idx].text(src).as_ref(), "observer" | "computed")
+            || !tokens[callee_idx + 1].is(src, "(")
+        {
+            continue;
+        }
+        let open = callee_idx + 1;
+        let Some(close) = matching(tokens, src, open, "(", ")") else { continue };
+        if ti <= callee_idx || ti >= close || tokens[ti].kind != TokenKind::Str {
+            continue;
+        }
+        for (a, b) in split_args(tokens, src, open + 1, close) {
+            if a == ti && b == a + 1 && tokens[a].kind == TokenKind::Str {
+                return Some(ThisRef::new(
+                    tokens[a].text(src).into_owned(),
+                    tokens[a].at(lines, src),
+                    ThisRefKind::Get,
+                ));
+            }
+        }
+    }
+
     // `get(this, 'key')` / `set(this, 'key', …)` and `get(this, 'api').fetchUser()`
     for fn_idx in 0..tokens.len().saturating_sub(4) {
         if tokens[fn_idx].kind != TokenKind::Ident
@@ -1059,6 +1083,14 @@ fn load_service_model(path: &str, project: &dyn ProjectAccess, root: &str) -> Op
     None
 }
 
+/// Range of a service's export body (`Service.extend({...})` / `class ... {`), for direct references.
+fn service_body_range(project: &dyn ProjectAccess, path: &str) -> Range {
+    let Some(model) = project.model(path) else { return Range::default() };
+    let Some(body) = model.bodies.first() else { return Range::default() };
+    let at = text::position(&model.text, body.start);
+    Range::new(at, at)
+}
+
 /// Members of the service referenced by an injection `Member`.
 fn service_members(
     injection: &Member,
@@ -1068,8 +1100,14 @@ fn service_members(
     let service_name = injection.service_name.as_deref().unwrap_or(&injection.name);
     let path = project.find_service(&dashify(service_name))?;
     let (rel, service) = load_service_model(&path, project, root)?;
-    let service_body = service.bodies.first()?;
-    let members = project.body_members(&service, service_body, root);
+    // A service may span several bodies, e.g. a native class plus `Service.reopen({...})`.
+    let mut members = Vec::new();
+    for service_body in &service.bodies {
+        members.extend(project.body_members(&service, service_body, root));
+    }
+    if members.is_empty() {
+        return None;
+    }
     Some((rel, members))
 }
 
@@ -1150,7 +1188,7 @@ pub fn resolve_in_body(
         let service_name = current.service_name.as_deref().unwrap_or(&current.name);
         match project.find_service(&dashify(service_name)) {
             Some(path) => (
-                Location { path: path.clone(), range: Range::default() },
+                Location { path: path.clone(), range: service_body_range(project, &path) },
                 format!(
                     "**{}** · service `{}` → `{}`",
                     current.name,
@@ -2160,6 +2198,48 @@ export default Component.extend(SharedMixin, {
         let caret = text::position(COMPONENT, inside_computed);
         let got = resolve_definition(&doc, caret, &EmptyProject, "").unwrap();
         assert_eq!(got.location.range.start.line, 6);
+    }
+
+    #[test]
+    fn resolves_observer_and_computed_dependency_strings() {
+        const SERVICE_SRC: &str = "import Service from '@ember/service';\nexport default Service.extend({\n  currentRouteName: null\n});\n";
+        struct RouterService;
+        impl ProjectAccess for RouterService {
+            fn read_file(&self, path: &str) -> Option<String> {
+                (path == "/app/services/router.js").then(|| SERVICE_SRC.to_owned())
+            }
+            fn body_members(&self, doc: &DocumentModel, body: &ObjectBody, root: &str) -> Vec<Member> {
+                default_body_members(doc, body, self, root)
+            }
+            fn find_service(&self, name: &str) -> Option<String> {
+                (name == "router").then(|| "/app/services/router.js".to_owned())
+            }
+        }
+        let src = r#"import Component from '@ember/component';
+import { observer, computed } from '@ember/object';
+import { inject as service } from '@ember/service';
+export default Component.extend({
+  isReady: false,
+  isLoaded: false,
+  router: service(),
+  show: observer('isReady', 'isLoaded', function() {}),
+  showing: computed('router.currentRouteName', function() {}),
+  run() {}
+});
+"#;
+        let doc = parse_model("/app/components/demo.js", src);
+        let line_of = |needle: &str| src.lines().position(|l| l.contains(needle)).unwrap() as u32;
+        for (key, decl) in [("isReady", "isReady: false"), ("isLoaded", "isLoaded: false")] {
+            let at = text::position(src, src.find(&format!("'{key}'")).unwrap() + 2);
+            let got = resolve_definition(&doc, at, &EmptyProject, "").unwrap();
+            assert_eq!(got.location.range.start.line, line_of(decl));
+            assert!(got.detail.contains("property"), "{key}: {}", got.detail);
+        }
+        let at = text::position(src, src.find("'router.currentRouteName'").unwrap() + 2);
+        let got = resolve_definition(&doc, at, &RouterService, "").unwrap();
+        assert_eq!(got.location.path, "/app/services/router.js");
+        assert_eq!(got.location.range.start.line, 2);
+        assert!(got.detail.contains("via `router`"), "{}", got.detail);
     }
 
     #[test]
